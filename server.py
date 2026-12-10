@@ -352,6 +352,7 @@ class Controller:
                 "duration": snap["duration"] if on_station and snap["duration"] else STATIONS[cued]["durationMs"] / 1000.0,
                 "volume": self.volume_for(cued),
                 "busy": self.busy,
+                "pending": self.working or not self.commands.empty(),
                 "error": self.error,
                 "notice": self.notice,
                 "noticeId": self.notice_id,
