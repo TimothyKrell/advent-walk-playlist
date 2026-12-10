@@ -67,9 +67,15 @@ To stop, close the Terminal window (or press Ctrl+C in it).
 
 ## If Spotify won't respond
 
+- **Pause doesn't work, or the remote says Spotify is playing on another
+  device:** Spotify on the Mac is sending audio somewhere else through Spotify
+  Connect, such as a phone or another computer. In Spotify on the Mac, click
+  the devices icon at the bottom right and choose this Mac. (When this happens
+  the remote turns the volume to 0, so the room still goes quiet.)
 - macOS may have blocked control of Spotify. Go to **System Settings →
   Privacy & Security → Automation → Terminal** and turn on **Spotify**.
 - Make sure Spotify is signed in and can play the playlist by hand.
+- `remote.log` in this folder records every command and error.
 
 ## Changing stations or songs
 
@@ -82,7 +88,11 @@ Artwork lives in `static/art/`.
 
 `server.py` is a small web server (Python standard library only, so it runs
 with the `python3` that macOS provides). It controls the Spotify desktop app
-through AppleScript and checks playback several times a second. When a song is
-less than a second from the end, it pauses the song and quietly loads the next
-station's song (muted, so nothing is heard). The phone page is plain
+through AppleScript and checks playback several times a second.
+
+Spotify reports each song as about a second longer than its audio. At the real
+end the playback position freezes briefly before Spotify moves on. In a song's
+last few seconds a tight watcher checks the position every ~40 ms and pauses as
+soon as it stops moving, before the next song can start. The remote then
+quietly loads the next station's song, muted, at 0:00. The phone page is plain
 HTML/JS in `static/`.
