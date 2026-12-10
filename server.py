@@ -28,9 +28,9 @@ LEVELS_FILE = os.path.join(ROOT, "levels.json")
 LOG_FILE = os.path.join(ROOT, "remote.log")
 PORT = int(os.environ.get("PORT", "8787"))
 
-# Pause this many seconds before a song's end so Spotify never rolls into the
-# next track on its own.
-END_GUARD_S = 0.7
+# When a song is this close to its end, a tight watcher takes over and pauses
+# it the instant the audio ends, so Spotify never rolls into the next track.
+END_WATCH_S = 4.0
 FADE_IN_S = 0.8
 FADE_OUT_S = 1.5
 
@@ -90,6 +90,79 @@ PAUSE_VERIFIED = """
 
 class Spotify:
     """Thin AppleScript wrapper around the Spotify desktop app."""
+
+    def __init__(self):
+        self._watch_lock = threading.Lock()
+        self._watch_proc = None
+
+    def watch_end(self, uri, duration_s):
+        """Block until the song ends, then pause it immediately.
+
+        Spotify's reported duration runs about a second past the real end of
+        the audio. At the real end the position freezes for ~0.9s before the
+        next song starts, so we pause as soon as the position stops moving.
+        Returns "ended", "rolled" (another song started), "stopped" (paused
+        by someone else), "cancelled" or "timeout".
+        """
+        script = f"""
+tell application "Spotify"
+  set lastPos to -1
+  set stalls to 0
+  repeat 300 times
+    if player state is not playing then return "stopped"
+    if (id of current track) is not "{uri}" then
+      pause
+      return "rolled"
+    end if
+    set p to player position
+    set remaining to {duration_s:.3f} - p
+    if remaining < 0.25 then
+      pause
+      return "ended"
+    end if
+    if p is less than or equal to lastPos and remaining < 3 then
+      set stalls to stalls + 1
+      if stalls is greater than or equal to 3 then
+        pause
+        return "ended"
+      end if
+    else
+      set stalls to 0
+    end if
+    set lastPos to p
+    delay 0.04
+  end repeat
+  return "timeout"
+end tell
+"""
+        try:
+            proc = subprocess.Popen(
+                ["osascript", "-"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True,
+            )
+        except OSError:
+            raise SpotifyError("osascript not found. This remote only runs on a Mac.")
+        with self._watch_lock:
+            self._watch_proc = proc
+        try:
+            out, err = proc.communicate(script, timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            return "timeout"
+        finally:
+            with self._watch_lock:
+                self._watch_proc = None
+        if proc.returncode != 0:
+            if proc.returncode < 0:
+                return "cancelled"
+            raise SpotifyError(_friendly_error(err))
+        return out.strip()
+
+    def stop_watch(self):
+        with self._watch_lock:
+            if self._watch_proc and self._watch_proc.poll() is None:
+                self._watch_proc.kill()
 
     def run(self, script, timeout=15.0):
         try:
@@ -308,6 +381,7 @@ class Controller:
     # ----- public API ----------------------------------------------------
     def submit(self, cmd, arg=None):
         log(f"command: {cmd}" + ("" if arg is None else f" {arg}"))
+        self.spotify.stop_watch()  # a user command takes over from the end-of-song watcher
         self.commands.put((cmd, arg))
 
     def set_volume(self, value):
@@ -503,16 +577,34 @@ class Controller:
         if snap["state"] == "playing":
             if snap["track"] == cued_uri:
                 remaining = snap["duration"] - snap["position"]
-                if snap["duration"] > 0 and remaining <= END_GUARD_S:
-                    self.end_pending = True
-                    self.submit("auto_end")
+                if snap["duration"] > 0 and remaining <= END_WATCH_S:
+                    self._watch_end(cued_uri, snap["duration"])
             elif prev.get("track") == cued_uri and prev.get("state") == "playing":
                 # Rolled past the end of our song into something else.
+                log("rolled past the end without the watcher; recovering")
                 self.end_pending = True
                 self.submit("recover", URI_TO_INDEX.get(snap["track"]))
         elif snap["track"] in URI_TO_INDEX and snap["track"] != cued_uri:
             # Someone picked a station in the Spotify app itself; follow along.
             self.cued = URI_TO_INDEX[snap["track"]]
+
+    def _watch_end(self, uri, duration):
+        try:
+            result = self.spotify.watch_end(uri, duration)
+        except SpotifyError as e:
+            self._fail(str(e), from_poll=True)
+            return
+        log(f"end watcher: {result}")
+        if result == "ended":
+            self.end_pending = True
+            self.submit("auto_end")
+        elif result == "rolled":
+            self.end_pending = True
+            try:
+                self._refresh()
+            except SpotifyError:
+                pass
+            self.submit("recover", URI_TO_INDEX.get(self.snap.get("track")))
 
     def adopt_current(self):
         """On startup, if Spotify is already on one of our tracks, start from it."""
