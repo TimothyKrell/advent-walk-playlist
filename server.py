@@ -25,6 +25,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(ROOT, "static")
 STATIONS_FILE = os.path.join(ROOT, "stations.json")
 LEVELS_FILE = os.path.join(ROOT, "levels.json")
+LOG_FILE = os.path.join(ROOT, "remote.log")
 PORT = int(os.environ.get("PORT", "8787"))
 
 # Pause this many seconds before a song's end so Spotify never rolls into the
@@ -41,6 +42,19 @@ DEFAULT_VOLUME = int(CONFIG.get("defaultVolume", 70))
 URI_TO_INDEX = {s["uri"]: i for i, s in enumerate(STATIONS)}
 
 
+_log_lock = threading.Lock()
+
+
+def log(msg):
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}"
+    with _log_lock:
+        try:
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+
 class SpotifyError(Exception):
     pass
 
@@ -54,48 +68,45 @@ def _friendly_error(stderr):
     return stderr.strip() or "Spotify did not respond."
 
 
+OTHER_DEVICE = (
+    "Spotify on this Mac is playing on another device, so it can't be paused from here. "
+    "In Spotify, click the devices icon (bottom right) and choose this Mac."
+)
+
+# AppleScript fragment: pause, and keep insisting until Spotify reports it.
+PAUSE_VERIFIED = """
+  pause
+  set isPaused to false
+  repeat 20 times
+    delay 0.1
+    if player state is not playing then
+      set isPaused to true
+      exit repeat
+    end if
+    pause
+  end repeat
+"""
+
+
 class Spotify:
-    """Thin AppleScript wrapper. Long-running scripts (fades) can be cancelled."""
+    """Thin AppleScript wrapper around the Spotify desktop app."""
 
-    def __init__(self):
-        self._proc_lock = threading.Lock()
-        self._proc = None
-
-    def run(self, script, timeout=15.0, cancellable=False):
+    def run(self, script, timeout=15.0):
         try:
-            proc = subprocess.Popen(
-                ["osascript", "-"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+            proc = subprocess.run(
+                ["osascript", "-"], input=script, capture_output=True, text=True, timeout=timeout
             )
+        except subprocess.TimeoutExpired:
+            raise SpotifyError("Spotify took too long to respond.")
         except OSError:
             raise SpotifyError("osascript not found. This remote only runs on a Mac.")
-        if cancellable:
-            with self._proc_lock:
-                self._proc = proc
-        try:
-            out, err = proc.communicate(script, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            raise SpotifyError("Spotify took too long to respond.")
-        finally:
-            if cancellable:
-                with self._proc_lock:
-                    if self._proc is proc:
-                        self._proc = None
         if proc.returncode != 0:
-            if proc.returncode < 0:  # killed by cancel()
-                return ""
-            raise SpotifyError(_friendly_error(err))
-        return out.strip()
-
-    def cancel(self):
-        with self._proc_lock:
-            if self._proc and self._proc.poll() is None:
-                self._proc.kill()
+            log(f"osascript error: {proc.stderr.strip()}")
+            raise SpotifyError(_friendly_error(proc.stderr))
+        out = proc.stdout.strip()
+        if out == "stuck":
+            raise SpotifyError(OTHER_DEVICE)
+        return out
 
     def status(self):
         out = self.run(
@@ -150,7 +161,10 @@ end if
         raise SpotifyError("Spotify didn't open. Open it on the Mac and try again.")
 
     def load_paused(self, uri, volume):
-        """Silently load a track at 0:00, paused, then restore the volume."""
+        """Silently load a track at 0:00, paused, then restore the volume.
+
+        If Spotify refuses to pause, the volume stays at 0 so nothing is heard.
+        """
         self.ensure_running()
         self.run(
             f"""
@@ -161,7 +175,7 @@ tell application "Spotify"
   end try
   set sound volume to 0
   play track "{uri}" in context "{PLAYLIST}"
-  repeat 60 times
+  repeat 80 times
     set isReady to false
     try
       if (id of current track) is "{uri}" and player state is playing then set isReady to true
@@ -169,13 +183,18 @@ tell application "Spotify"
     if isReady then exit repeat
     delay 0.05
   end repeat
-  pause
-  delay 0.05
+  delay 0.25
+{PAUSE_VERIFIED}
+  if not isPaused then return "stuck"
   set player position to 0
+  delay 0.2
+{PAUSE_VERIFIED}
+  if not isPaused then return "stuck"
   set sound volume to {int(volume)}
+  return "ok"
 end tell
 """,
-            timeout=12.0,
+            timeout=15.0,
         )
 
     def play(self, volume, fade_in):
@@ -191,8 +210,7 @@ tell application "Spotify"
     set sound volume to round ({int(volume)} * i / {steps})
   end repeat
 end tell
-""",
-                cancellable=True,
+"""
             )
         else:
             self.run(
@@ -210,15 +228,27 @@ tell application "Spotify"
       delay {FADE_OUT_S / steps}
     end repeat
   end if
-  pause
+{PAUSE_VERIFIED}
+  if not isPaused then return "stuck"
   set sound volume to {int(volume)}
+  return "ok"
 end tell
-""",
-            cancellable=True,
+"""
         )
 
     def pause_now(self):
-        self.run('tell application "Spotify" to pause')
+        self.run(
+            f"""
+tell application "Spotify"
+{PAUSE_VERIFIED}
+  if not isPaused then
+    set sound volume to 0
+    return "stuck"
+  end if
+  return "ok"
+end tell
+"""
+        )
 
     def set_volume(self, volume):
         self.run(f'tell application "Spotify" to set sound volume to {int(volume)}')
@@ -228,9 +258,11 @@ end tell
             f"""
 tell application "Spotify"
   set sound volume to 0
-  pause
+{PAUSE_VERIFIED}
+  if not isPaused then return "stuck"
   set player position to 0
   set sound volume to {int(volume)}
+  return "ok"
 end tell
 """
         )
@@ -248,6 +280,7 @@ class Controller:
         self.prev_snap = dict(self.snap)
         self.busy = None
         self.error = None
+        self.error_from_poll = False
         self.notice = None
         self.notice_id = 0
         self.end_pending = False
@@ -274,8 +307,7 @@ class Controller:
 
     # ----- public API ----------------------------------------------------
     def submit(self, cmd, arg=None):
-        # A new command interrupts any fade in progress.
-        self.spotify.cancel()
+        log(f"command: {cmd}" + ("" if arg is None else f" {arg}"))
         self.commands.put((cmd, arg))
 
     def set_volume(self, value):
@@ -289,7 +321,7 @@ class Controller:
             if self.snap.get("track") == STATIONS[i]["uri"] and not self.busy:
                 self.spotify.set_volume(value)
         except SpotifyError as e:
-            self.error = str(e)
+            self._fail(str(e))
 
     def state(self):
         with self.lock:
@@ -327,6 +359,12 @@ class Controller:
             }
 
     # ----- worker ----------------------------------------------------------
+    def _fail(self, message, from_poll=False):
+        if message != self.error:
+            log(f"error: {message}")
+        self.error = message
+        self.error_from_poll = from_poll
+
     def _set_notice(self, text):
         self.notice = text
         self.notice_id += 1
@@ -429,9 +467,9 @@ class Controller:
                 self._do(cmd, arg)
                 self.error = None
             except SpotifyError as e:
-                self.error = str(e)
+                self._fail(str(e))
             except Exception as e:  # keep the worker alive no matter what
-                self.error = f"Unexpected error: {e}"
+                self._fail(f"Unexpected error: {e}")
             finally:
                 self.busy = None
                 try:
@@ -449,10 +487,10 @@ class Controller:
             time.sleep(0.25 if playing else 0.75)
             try:
                 snap = self._refresh()
-                if self.error and "Spotify" in self.error and snap["state"] != "notrunning":
+                if self.error and self.error_from_poll:
                     self.error = None
             except SpotifyError as e:
-                self.error = str(e)
+                self._fail(str(e), from_poll=True)
                 continue
             if self.working or self.busy or not self.commands.empty() or self.end_pending:
                 continue
@@ -480,7 +518,7 @@ class Controller:
         try:
             snap = self._refresh()
         except SpotifyError as e:
-            self.error = str(e)
+            self._fail(str(e), from_poll=True)
             return
         if snap["track"] in URI_TO_INDEX:
             self.cued = URI_TO_INDEX[snap["track"]]
@@ -591,6 +629,7 @@ def main():
             subprocess.run(["open", f"http://localhost:{PORT}/connect"])
         sys.exit(1)
 
+    log(f"server started on port {PORT}")
     CONTROLLER.adopt_current()
     threading.Thread(target=CONTROLLER.worker, daemon=True).start()
     threading.Thread(target=CONTROLLER.poller, daemon=True).start()
