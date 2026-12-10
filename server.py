@@ -480,6 +480,7 @@ class Controller:
                 snap = self.snap
             resume_mid_song = snap["position"] > 1.0
             self.busy = None
+            self.walk_done = False
             self.spotify.play(self.volume_for(self.cued), fade_in=resume_mid_song)
         elif cmd == "pause":
             self._stop_current()
