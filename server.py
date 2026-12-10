@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""Advent Walk Remote: a phone-friendly controller for Spotify on this Mac.
+
+Runs a small web server on the local network. Open it on a phone to play,
+pause, cue stations, and set volume. Spotify is driven via AppleScript, so the
+Spotify desktop app must be installed and signed in on this Mac.
+
+Only the Python standard library is used (works with the /usr/bin/python3 that
+ships with macOS Command Line Tools).
+"""
+
+import json
+import os
+import queue
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(ROOT, "static")
+STATIONS_FILE = os.path.join(ROOT, "stations.json")
+LEVELS_FILE = os.path.join(ROOT, "levels.json")
+PORT = int(os.environ.get("PORT", "8787"))
+
+# Pause this many seconds before a song's end so Spotify never rolls into the
+# next track on its own.
+END_GUARD_S = 0.7
+FADE_IN_S = 0.8
+FADE_OUT_S = 1.5
+
+with open(STATIONS_FILE, encoding="utf-8") as f:
+    CONFIG = json.load(f)
+STATIONS = CONFIG["stations"]
+PLAYLIST = CONFIG["playlist"]
+DEFAULT_VOLUME = int(CONFIG.get("defaultVolume", 70))
+URI_TO_INDEX = {s["uri"]: i for i, s in enumerate(STATIONS)}
+
+
+class SpotifyError(Exception):
+    pass
+
+
+def _friendly_error(stderr):
+    if "-1743" in stderr or "Not authorized" in stderr:
+        return ("macOS blocked control of Spotify. Open System Settings > Privacy & "
+                "Security > Automation and allow Terminal to control Spotify.")
+    if "-600" in stderr or "isn't running" in stderr:
+        return "Spotify isn't running. Open Spotify on the Mac."
+    return stderr.strip() or "Spotify did not respond."
+
+
+class Spotify:
+    """Thin AppleScript wrapper. Long-running scripts (fades) can be cancelled."""
+
+    def __init__(self):
+        self._proc_lock = threading.Lock()
+        self._proc = None
+
+    def run(self, script, timeout=15.0, cancellable=False):
+        try:
+            proc = subprocess.Popen(
+                ["osascript", "-"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except OSError:
+            raise SpotifyError("osascript not found. This remote only runs on a Mac.")
+        if cancellable:
+            with self._proc_lock:
+                self._proc = proc
+        try:
+            out, err = proc.communicate(script, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise SpotifyError("Spotify took too long to respond.")
+        finally:
+            if cancellable:
+                with self._proc_lock:
+                    if self._proc is proc:
+                        self._proc = None
+        if proc.returncode != 0:
+            if proc.returncode < 0:  # killed by cancel()
+                return ""
+            raise SpotifyError(_friendly_error(err))
+        return out.strip()
+
+    def cancel(self):
+        with self._proc_lock:
+            if self._proc and self._proc.poll() is None:
+                self._proc.kill()
+
+    def status(self):
+        out = self.run(
+            """
+if application "Spotify" is running then
+  tell application "Spotify"
+    set st to player state as string
+    set tid to ""
+    set pos to 0
+    set dur to 0
+    try
+      set tid to id of current track
+      set dur to duration of current track
+      set pos to player position
+    end try
+    return st & tab & tid & tab & (pos as string) & tab & (dur as string)
+  end tell
+else
+  return "notrunning"
+end if
+""",
+            timeout=5.0,
+        )
+        if out == "notrunning":
+            return {"state": "notrunning", "track": "", "position": 0.0, "duration": 0.0}
+        parts = out.split("\t")
+        while len(parts) < 4:
+            parts.append("0")
+
+        def num(s):
+            try:
+                return float(s.replace(",", "."))
+            except ValueError:
+                return 0.0
+
+        return {
+            "state": parts[0],
+            "track": parts[1],
+            "position": num(parts[2]),
+            "duration": num(parts[3]) / 1000.0,
+        }
+
+    def ensure_running(self):
+        if self.status()["state"] != "notrunning":
+            return
+        subprocess.run(["open", "-g", "-a", "Spotify"])
+        for _ in range(60):
+            time.sleep(0.5)
+            if self.status()["state"] != "notrunning":
+                time.sleep(2.5)  # give it a moment to finish starting up
+                return
+        raise SpotifyError("Spotify didn't open. Open it on the Mac and try again.")
+
+    def load_paused(self, uri, volume):
+        """Silently load a track at 0:00, paused, then restore the volume."""
+        self.ensure_running()
+        self.run(
+            f"""
+tell application "Spotify"
+  try
+    set shuffling to false
+    set repeating to false
+  end try
+  set sound volume to 0
+  play track "{uri}" in context "{PLAYLIST}"
+  repeat 60 times
+    set ok to false
+    try
+      if (id of current track) is "{uri}" and player state is playing then set ok to true
+    end try
+    if ok then exit repeat
+    delay 0.05
+  end repeat
+  pause
+  delay 0.05
+  set player position to 0
+  set sound volume to {int(volume)}
+end tell
+""",
+            timeout=12.0,
+        )
+
+    def play(self, volume, fade_in):
+        if fade_in:
+            steps = 12
+            self.run(
+                f"""
+tell application "Spotify"
+  set sound volume to 0
+  play
+  repeat with i from 1 to {steps}
+    delay {FADE_IN_S / steps}
+    set sound volume to round ({int(volume)} * i / {steps})
+  end repeat
+end tell
+""",
+                cancellable=True,
+            )
+        else:
+            self.run(
+                f'tell application "Spotify"\nset sound volume to {int(volume)}\nplay\nend tell'
+            )
+
+    def fade_out_and_pause(self, volume):
+        steps = 15
+        self.run(
+            f"""
+tell application "Spotify"
+  if player state is playing then
+    repeat with i from {steps - 1} to 0 by -1
+      set sound volume to round ({int(volume)} * i / {steps})
+      delay {FADE_OUT_S / steps}
+    end repeat
+  end if
+  pause
+  set sound volume to {int(volume)}
+end tell
+""",
+            cancellable=True,
+        )
+
+    def pause_now(self):
+        self.run('tell application "Spotify" to pause')
+
+    def set_volume(self, volume):
+        self.run(f'tell application "Spotify" to set sound volume to {int(volume)}')
+
+    def silence_and_rewind(self, volume):
+        self.run(
+            f"""
+tell application "Spotify"
+  set sound volume to 0
+  pause
+  set player position to 0
+  set sound volume to {int(volume)}
+end tell
+"""
+        )
+
+
+class Controller:
+    def __init__(self):
+        self.spotify = Spotify()
+        self.lock = threading.RLock()
+        self.commands = queue.Queue()
+        self.cued = 0
+        self.levels = self._load_levels()
+        self.snap = {"state": "unknown", "track": "", "position": 0.0, "duration": 0.0}
+        self.snap_time = time.time()
+        self.prev_snap = dict(self.snap)
+        self.busy = None
+        self.error = None
+        self.notice = None
+        self.notice_id = 0
+        self.end_pending = False
+        self.working = False
+        self.walk_done = False
+
+    # ----- persistence -------------------------------------------------
+    def _load_levels(self):
+        try:
+            with open(LEVELS_FILE, encoding="utf-8") as f:
+                data = json.load(f)
+            return {k: int(v) for k, v in data.items() if k in URI_TO_INDEX}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_levels(self):
+        tmp = LEVELS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.levels, f, indent=2)
+        os.replace(tmp, LEVELS_FILE)
+
+    def volume_for(self, i):
+        return self.levels.get(STATIONS[i]["uri"], DEFAULT_VOLUME)
+
+    # ----- public API ----------------------------------------------------
+    def submit(self, cmd, arg=None):
+        # A new command interrupts any fade in progress.
+        self.spotify.cancel()
+        self.commands.put((cmd, arg))
+
+    def set_volume(self, value):
+        """Volume is applied immediately (not queued) so the slider feels live."""
+        value = max(0, min(100, int(round(value))))
+        with self.lock:
+            i = self.cued
+            self.levels[STATIONS[i]["uri"]] = value
+            self._save_levels()
+        try:
+            if self.snap.get("track") == STATIONS[i]["uri"] and not self.busy:
+                self.spotify.set_volume(value)
+        except SpotifyError as e:
+            self.error = str(e)
+
+    def state(self):
+        with self.lock:
+            snap = dict(self.snap)
+            cued = self.cued
+            on_station = snap["track"] == STATIONS[cued]["uri"]
+            position = snap["position"] if on_station else 0.0
+            if on_station and snap["state"] == "playing":
+                position += time.time() - self.snap_time
+            return {
+                "title": CONFIG.get("title", "Advent Walk"),
+                "stations": [
+                    {
+                        "label": s["label"],
+                        "name": s["name"],
+                        "song": s["song"],
+                        "artist": s["artist"],
+                        "art": s["art"],
+                        "duration": s["durationMs"] / 1000.0,
+                        "volume": self.volume_for(i),
+                    }
+                    for i, s in enumerate(STATIONS)
+                ],
+                "cued": cued,
+                "spotify": snap["state"],
+                "onStation": on_station,
+                "position": position,
+                "duration": snap["duration"] if on_station and snap["duration"] else STATIONS[cued]["durationMs"] / 1000.0,
+                "volume": self.volume_for(cued),
+                "busy": self.busy,
+                "error": self.error,
+                "notice": self.notice,
+                "noticeId": self.notice_id,
+                "walkDone": self.walk_done,
+            }
+
+    # ----- worker ----------------------------------------------------------
+    def _set_notice(self, text):
+        self.notice = text
+        self.notice_id += 1
+
+    def _refresh(self):
+        snap = self.spotify.status()
+        with self.lock:
+            self.prev_snap = self.snap
+            self.snap = snap
+            self.snap_time = time.time()
+        return snap
+
+    def _stop_current(self):
+        snap = self._refresh()
+        if snap["state"] == "playing":
+            on_station = snap["track"] == STATIONS[self.cued]["uri"]
+            vol = self.volume_for(self.cued) if on_station else DEFAULT_VOLUME
+            self.spotify.fade_out_and_pause(vol)
+
+    def _load(self, i, note=True):
+        self.busy = f"Getting {STATIONS[i]['label']} ready…"
+        self.cued = i
+        self.walk_done = False
+        self.spotify.load_paused(STATIONS[i]["uri"], self.volume_for(i))
+        self._refresh()
+        if note:
+            s = STATIONS[i]
+            self._set_notice(f"{s['label']} ready: {s['song']}")
+
+    def _do(self, cmd, arg):
+        if cmd == "play":
+            snap = self._refresh()
+            uri = STATIONS[self.cued]["uri"]
+            if snap["state"] == "playing" and snap["track"] == uri:
+                return
+            if snap["track"] != uri or snap["state"] not in ("paused", "playing"):
+                self._load(self.cued, note=False)
+                snap = self.snap
+            resume_mid_song = snap["position"] > 1.0
+            self.busy = None
+            self.spotify.play(self.volume_for(self.cued), fade_in=resume_mid_song)
+        elif cmd == "pause":
+            self._stop_current()
+        elif cmd == "toggle":
+            snap = self._refresh()
+            if snap["state"] == "playing":
+                self._stop_current()
+            else:
+                self._do("play", None)
+        elif cmd == "next":
+            if self.cued < len(STATIONS) - 1:
+                self._stop_current()
+                self._load(self.cued + 1)
+        elif cmd == "prev":
+            if self.cued > 0:
+                self._stop_current()
+                self._load(self.cued - 1)
+        elif cmd == "restart":
+            self._stop_current()
+            self._load(self.cued)
+        elif cmd == "cue":
+            i = int(arg)
+            if 0 <= i < len(STATIONS):
+                self._stop_current()
+                self._load(i)
+        elif cmd == "auto_end":
+            finished = self.cued
+            self.spotify.pause_now()
+            self._refresh()
+            if finished < len(STATIONS) - 1:
+                self._load(finished + 1, note=False)
+                nxt = STATIONS[finished + 1]
+                self._set_notice(
+                    f"{STATIONS[finished]['label']} finished. {nxt['label']} is ready: {nxt['song']}"
+                )
+            else:
+                self.spotify.silence_and_rewind(self.volume_for(finished))
+                self.walk_done = True
+                self._set_notice("That was the last song. The walk is complete!")
+        elif cmd == "recover":
+            # Spotify slipped into another track. Silence it and treat that
+            # track as cued (or re-cue the next station if it isn't ours).
+            i = arg
+            if i is None:
+                if self.cued < len(STATIONS) - 1:
+                    self._load(self.cued + 1)
+                else:
+                    self.spotify.pause_now()
+                    self.walk_done = True
+            else:
+                self.cued = i
+                self.spotify.silence_and_rewind(self.volume_for(i))
+                self._set_notice(f"{STATIONS[i]['label']} ready: {STATIONS[i]['song']}")
+
+    def worker(self):
+        while True:
+            cmd, arg = self.commands.get()
+            self.working = True
+            try:
+                self._do(cmd, arg)
+                self.error = None
+            except SpotifyError as e:
+                self.error = str(e)
+            except Exception as e:  # keep the worker alive no matter what
+                self.error = f"Unexpected error: {e}"
+            finally:
+                self.busy = None
+                try:
+                    self._refresh()
+                except SpotifyError:
+                    pass
+                if cmd == "auto_end" or cmd == "recover":
+                    self.end_pending = False
+                self.working = False
+
+    # ----- poller -----------------------------------------------------------
+    def poller(self):
+        while True:
+            playing = self.snap.get("state") == "playing"
+            time.sleep(0.25 if playing else 0.75)
+            try:
+                snap = self._refresh()
+                if self.error and "Spotify" in self.error and snap["state"] != "notrunning":
+                    self.error = None
+            except SpotifyError as e:
+                self.error = str(e)
+                continue
+            if self.working or self.busy or not self.commands.empty() or self.end_pending:
+                continue
+            self._watch(snap)
+
+    def _watch(self, snap):
+        cued_uri = STATIONS[self.cued]["uri"]
+        prev = self.prev_snap
+        if snap["state"] == "playing":
+            if snap["track"] == cued_uri:
+                remaining = snap["duration"] - snap["position"]
+                if snap["duration"] > 0 and remaining <= END_GUARD_S:
+                    self.end_pending = True
+                    self.submit("auto_end")
+            elif prev.get("track") == cued_uri and prev.get("state") == "playing":
+                # Rolled past the end of our song into something else.
+                self.end_pending = True
+                self.submit("recover", URI_TO_INDEX.get(snap["track"]))
+        elif snap["track"] in URI_TO_INDEX and snap["track"] != cued_uri:
+            # Someone picked a station in the Spotify app itself; follow along.
+            self.cued = URI_TO_INDEX[snap["track"]]
+
+    def adopt_current(self):
+        """On startup, if Spotify is already on one of our tracks, start from it."""
+        try:
+            snap = self._refresh()
+        except SpotifyError as e:
+            self.error = str(e)
+            return
+        if snap["track"] in URI_TO_INDEX:
+            self.cued = URI_TO_INDEX[snap["track"]]
+
+
+# ----- networking helpers ------------------------------------------------------
+
+def _cmd(args):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=3).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def connect_urls():
+    """Addresses a phone can use to reach this Mac, best first."""
+    primary = None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        primary = s.getsockname()[0]
+        s.close()
+    except OSError:
+        pass
+    ips = re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", _cmd(["ifconfig"]))
+    lan, tailnet = [], []
+    for ip in ips:
+        a, b = (int(x) for x in ip.split(".")[:2])
+        if ip.startswith("127.") or ip.startswith("169.254."):
+            continue
+        if a == 100 and 64 <= b <= 127:
+            tailnet.append(ip)
+        else:
+            lan.append(ip)
+    if primary in lan:
+        lan.remove(primary)
+        lan.insert(0, primary)
+    urls = [{"url": f"http://{ip}:{PORT}/", "kind": "Wi-Fi / local network"} for ip in lan]
+    host = _cmd(["scutil", "--get", "LocalHostName"])
+    if host:
+        urls.append({"url": f"http://{host}.local:{PORT}/", "kind": "Local name (backup)"})
+    urls += [{"url": f"http://{ip}:{PORT}/", "kind": "Tailscale"} for ip in tailnet]
+    return urls
+
+
+# ----- HTTP --------------------------------------------------------------------
+
+CONTROLLER = Controller()
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=STATIC_DIR, **kwargs)
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def end_headers(self):
+        path = urlparse(self.path).path
+        if path.startswith("/api/") or path.endswith(".html") or path in ("/", "/connect"):
+            self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def _json(self, obj, status=200):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/api/state":
+            return self._json(CONTROLLER.state())
+        if path == "/api/urls":
+            return self._json({"urls": connect_urls(), "port": PORT})
+        if path == "/connect":
+            self.path = "/connect.html"
+        return super().do_GET()
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}") if length else {}
+        except ValueError:
+            body = {}
+        name = path[len("/api/"):] if path.startswith("/api/") else ""
+        if name == "volume":
+            CONTROLLER.set_volume(float(body.get("value", DEFAULT_VOLUME)))
+        elif name in ("play", "pause", "toggle", "next", "prev", "restart"):
+            CONTROLLER.submit(name)
+        elif name == "cue":
+            CONTROLLER.submit("cue", int(body.get("index", 0)))
+        else:
+            return self._json({"error": "unknown command"}, 404)
+        return self._json(CONTROLLER.state())
+
+
+def main():
+    try:
+        server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    except OSError:
+        print(f"\nPort {PORT} is busy. Is Advent Walk Remote already running?")
+        print(f"Open http://localhost:{PORT}/connect to check.\n")
+        if "--no-browser" not in sys.argv:
+            subprocess.run(["open", f"http://localhost:{PORT}/connect"])
+        sys.exit(1)
+
+    CONTROLLER.adopt_current()
+    threading.Thread(target=CONTROLLER.worker, daemon=True).start()
+    threading.Thread(target=CONTROLLER.poller, daemon=True).start()
+
+    print("\n  Advent Walk Remote is running.\n")
+    for u in connect_urls():
+        print(f"    {u['url']:<38} {u['kind']}")
+    print(f"\n  Scan the QR code at http://localhost:{PORT}/connect with your phone.")
+    print("  Keep this window open during the walk. Press Ctrl+C to stop.\n")
+    if CONTROLLER.error:
+        print(f"  ! {CONTROLLER.error}\n")
+    if "--no-browser" not in sys.argv:
+        subprocess.run(["open", f"http://localhost:{PORT}/connect"])
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
+if __name__ == "__main__":
+    main()

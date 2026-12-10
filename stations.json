@@ -1,0 +1,88 @@
+{
+  "title": "Advent Walk 2026",
+  "playlist": "spotify:playlist:2yVkd7PGfLAlc4MOKGFWkQ",
+  "defaultVolume": 70,
+  "stations": [
+    {
+      "label": "Station 1",
+      "name": "Mary & Gabriel",
+      "song": "Carol of the Bells",
+      "artist": "Clamavi De Profundis",
+      "uri": "spotify:track:2smdc1F3NsELuc28ABA7kU",
+      "durationMs": 202872,
+      "art": "art/1.jpg"
+    },
+    {
+      "label": "Station 2",
+      "name": "Mary & Elizabeth",
+      "song": "Gaudete",
+      "artist": "Clamavi De Profundis",
+      "uri": "spotify:track:7gQacW4yuu2KYWCjTMcTu3",
+      "durationMs": 119337,
+      "art": "art/2.jpg"
+    },
+    {
+      "label": "Station 3",
+      "name": "Joseph Dreams",
+      "song": "In the Bleak Midwinter",
+      "artist": "Annie Lennox",
+      "uri": "spotify:track:4gOz287ni13uUHErz8eiBe",
+      "durationMs": 210840,
+      "art": "art/3.jpg"
+    },
+    {
+      "label": "Station 4",
+      "name": "Journey to Bethlehem",
+      "song": "What Child Is This?",
+      "artist": "VOCES8",
+      "uri": "spotify:track:0Mo7EZsGF5aQlVZEe4DnRR",
+      "durationMs": 232127,
+      "art": "art/4.jpg"
+    },
+    {
+      "label": "Station 5",
+      "name": "Angel & Shepherds",
+      "song": "The Wexford Carol",
+      "artist": "Alison Krauss, Yo-Yo Ma",
+      "uri": "spotify:track:2OVCLE9fplTVMAYn2NsQW3",
+      "durationMs": 260400,
+      "art": "art/5.jpg"
+    },
+    {
+      "label": "Station 6",
+      "name": "Herod & Scribes",
+      "song": "O Little Town of Bethlehem",
+      "artist": "Annie Lennox",
+      "uri": "spotify:track:3sEkuMI54oYIuzrdvlfHZP",
+      "durationMs": 210840,
+      "art": "art/6.jpg"
+    },
+    {
+      "label": "Station 7",
+      "name": "The Three Kings",
+      "song": "March of the Kings",
+      "artist": "Nowell Sing We Clear",
+      "uri": "spotify:track:4GAnv0TSBv3q6o6SVAQxXw",
+      "durationMs": 262200,
+      "art": "art/7.jpg"
+    },
+    {
+      "label": "Station 8",
+      "name": "The Manger",
+      "song": "Born on a New Day",
+      "artist": "The King's Singers",
+      "uri": "spotify:track:1o84DIrL1FBNTfJes1Ixnq",
+      "durationMs": 161546,
+      "art": "art/8.jpg"
+    },
+    {
+      "label": "Closing",
+      "name": "Walking Back Inside",
+      "song": "Good King Wenceslas",
+      "artist": "Canadian Brass",
+      "uri": "spotify:track:1LYqQBm1L3hQ7xJ0dB4R3X",
+      "durationMs": 83586,
+      "art": "art/9.jpg"
+    }
+  ]
+}
