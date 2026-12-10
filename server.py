@@ -165,14 +165,22 @@ end tell
                 self._watch_proc.kill()
 
     def run(self, script, timeout=15.0):
-        try:
-            proc = subprocess.run(
-                ["osascript", "-"], input=script, capture_output=True, text=True, timeout=timeout
-            )
-        except subprocess.TimeoutExpired:
-            raise SpotifyError("Spotify took too long to respond.")
-        except OSError:
-            raise SpotifyError("osascript not found. This remote only runs on a Mac.")
+        for attempt in (1, 2):
+            try:
+                proc = subprocess.run(
+                    ["osascript", "-"], input=script, capture_output=True, text=True, timeout=timeout
+                )
+            except subprocess.TimeoutExpired:
+                raise SpotifyError("Spotify took too long to respond.")
+            except OSError:
+                raise SpotifyError("osascript not found. This remote only runs on a Mac.")
+            # macOS occasionally rejects the very first Apple Event of a new
+            # process with -1743 even when permission is granted; retry once.
+            if proc.returncode != 0 and "-1743" in proc.stderr and attempt == 1:
+                log("osascript -1743, retrying once")
+                time.sleep(0.5)
+                continue
+            break
         if proc.returncode != 0:
             log(f"osascript error: {proc.stderr.strip()}")
             raise SpotifyError(_friendly_error(proc.stderr))

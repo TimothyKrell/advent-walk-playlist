@@ -269,7 +269,7 @@ function render() {
   pill.className = 'pill';
   let hint = '';
   if (S.spotify === 'notrunning') { pt.textContent = 'Spotify is closed'; hint = 'Open Spotify on the Mac, or press play to launch it.'; }
-  else if (S.busy) { pill.classList.add('busy'); pt.textContent = 'Getting ready…'; }
+  else if (S.busy || S.pending) { pill.classList.add('busy'); pt.textContent = S.busy ? 'Getting ready…' : 'One moment…'; }
   else if (isPlaying()) { pill.classList.add('playing'); pt.textContent = 'Playing'; hint = 'Pause fades out gently.'; }
   else if (S.walkDone) { pt.textContent = 'Walk complete'; hint = 'Tap any station below to play it again.'; }
   else if (S.onStation && S.position > 1) { pt.textContent = 'Paused'; hint = 'Play picks up where it left off.'; }
