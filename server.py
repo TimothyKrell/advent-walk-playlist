@@ -102,16 +102,16 @@ class Spotify:
             """
 if application "Spotify" is running then
   tell application "Spotify"
-    set st to player state as string
-    set tid to ""
-    set pos to 0
-    set dur to 0
+    set pState to player state as string
+    set tId to ""
+    set pPos to 0
+    set pDur to 0
     try
-      set tid to id of current track
-      set dur to duration of current track
-      set pos to player position
+      set tId to id of current track
+      set pDur to duration of current track
+      set pPos to player position
     end try
-    return st & tab & tid & tab & (pos as string) & tab & (dur as string)
+    return pState & tab & tId & tab & (pPos as string) & tab & (pDur as string)
   end tell
 else
   return "notrunning"
@@ -162,11 +162,11 @@ tell application "Spotify"
   set sound volume to 0
   play track "{uri}" in context "{PLAYLIST}"
   repeat 60 times
-    set ok to false
+    set isReady to false
     try
-      if (id of current track) is "{uri}" and player state is playing then set ok to true
+      if (id of current track) is "{uri}" and player state is playing then set isReady to true
     end try
-    if ok then exit repeat
+    if isReady then exit repeat
     delay 0.05
   end repeat
   pause
