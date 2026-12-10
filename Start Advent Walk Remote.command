@@ -9,5 +9,8 @@ if ! pgrep -xq Spotify; then
   open -g -a Spotify 2>/dev/null || echo "  ! Spotify isn't installed. Install it from spotify.com first."
 fi
 
+# Stop a copy that may still be running from earlier.
+pkill -f "$PWD/server.py" 2>/dev/null && sleep 1
+
 # caffeinate keeps the Mac from sleeping while the remote is running.
-exec /usr/bin/caffeinate -ims /usr/bin/python3 server.py "$@"
+exec /usr/bin/caffeinate -ims /usr/bin/python3 "$PWD/server.py" "$@"
