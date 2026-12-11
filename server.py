@@ -108,15 +108,23 @@ class Spotify:
 tell application "Spotify"
   set lastPos to -1
   set stalls to 0
+  set p to 0
   repeat 300 times
-    if player state is not playing then return "stopped"
     if (id of current track) is not "{uri}" then
+      set sound volume to 0
       pause
       return "rolled"
     end if
+    if player state is not playing then
+      if ({duration_s:.3f} - p) < 3 then
+        pause
+        return "ended"
+      end if
+      return "stopped"
+    end if
     set p to player position
     set remaining to {duration_s:.3f} - p
-    if remaining < 0.25 then
+    if remaining < 0.2 then
       pause
       return "ended"
     end if
@@ -130,7 +138,7 @@ tell application "Spotify"
       set stalls to 0
     end if
     set lastPos to p
-    delay 0.04
+    delay 0.03
   end repeat
   return "timeout"
 end tell
