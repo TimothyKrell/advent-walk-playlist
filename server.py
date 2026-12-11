@@ -279,6 +279,11 @@ tell application "Spotify"
   delay 0.2
 {PAUSE_VERIFIED}
   if not isPaused then return "stuck"
+  repeat 8 times
+    if player position < 0.15 then exit repeat
+    set player position to 0
+    delay 0.15
+  end repeat
   set sound volume to {int(volume)}
   return "ok"
 end tell
@@ -302,8 +307,10 @@ end tell
 """
             )
         else:
+            # Starting a song from the top: make sure it really starts at 0:00.
             self.run(
-                f'tell application "Spotify"\nset sound volume to {int(volume)}\nplay\nend tell'
+                f'tell application "Spotify"\nset player position to 0\n'
+                f'set sound volume to {int(volume)}\nplay\nend tell'
             )
 
     def fade_out_and_pause(self, volume):
@@ -494,7 +501,7 @@ class Controller:
             if snap["track"] != uri or snap["state"] not in ("paused", "playing"):
                 self._load(self.cued, note=False)
                 snap = self.snap
-            resume_mid_song = snap["position"] > 1.0
+            resume_mid_song = snap["position"] > 2.0
             self.busy = None
             self.walk_done = False
             self.spotify.play(self.volume_for(self.cued), fade_in=resume_mid_song)
