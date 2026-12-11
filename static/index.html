@@ -88,6 +88,23 @@
   .progress { margin-top: 14px; }
   .track { height: 6px; border-radius: 6px; background: rgba(255,255,255,.12); overflow: hidden; }
   .fill { height: 100%; width: 0; background: linear-gradient(90deg, var(--gold-deep), var(--gold)); border-radius: 6px; transition: width .25s linear; }
+  .fill { position: relative; }
+  .knob { display: none; position: absolute; right: -11px; top: 50%; width: 22px; height: 22px; margin-top: -11px; border-radius: 50%; background: #fff; box-shadow: 0 2px 10px rgba(0,0,0,.45); }
+  body.scrub .progress { touch-action: none; cursor: pointer; padding: 10px 0 0; margin-top: 6px; }
+  body.scrub .track { height: 12px; overflow: visible; }
+  body.scrub .fill { transition: none; }
+  body.scrub .knob { display: block; }
+  body.scrub.dragging .fill { background: linear-gradient(90deg, #b9a6ff, #e6dcff); }
+  .skips { display: none; align-items: center; justify-content: space-between; margin-top: 12px; }
+  body.scrub .skips { display: flex; }
+  .skip { padding: 9px 16px; border-radius: 12px; background: rgba(255,255,255,.1); font-weight: 700; font-size: 15px; }
+  .skip:active { background: rgba(255,255,255,.2); }
+  .scrub-hint { font-size: 12.5px; color: var(--muted); }
+  .tools { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 18px; color: var(--muted); font-size: 14px; }
+  .switch { position: relative; width: 46px; height: 28px; border-radius: 999px; background: rgba(255,255,255,.18); transition: background .15s; }
+  .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; transition: transform .15s; }
+  .switch.on { background: #8b6fd6; }
+  .switch.on::after { transform: translateX(18px); }
   .times { display: flex; justify-content: space-between; margin-top: 7px; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .times .left { color: var(--text); font-weight: 600; }
 
@@ -164,9 +181,14 @@
       </div>
     </div>
     <div class="pill" id="pill"><span class="bars"><i></i><i></i><i></i></span><span id="pillText">—</span></div>
-    <div class="progress">
-      <div class="track"><div class="fill" id="fill"></div></div>
+    <div class="progress" id="progress">
+      <div class="track"><div class="fill" id="fill"><span class="knob"></span></div></div>
       <div class="times"><span class="left" id="elapsed">0:00</span><span id="remaining">-0:00</span></div>
+    </div>
+    <div class="skips" id="skips">
+      <button class="skip" id="back15">−15s</button>
+      <span class="scrub-hint">Drag the bar to jump</span>
+      <button class="skip" id="fwd15">+15s</button>
     </div>
   </section>
 
@@ -196,6 +218,11 @@
 
   <h2>Stations</h2>
   <div class="list" id="list"></div>
+
+  <div class="tools">
+    <span>Test tools (scrub through songs)</span>
+    <button class="switch" id="toolsSwitch" aria-label="Test tools"></button>
+  </div>
 
   <footer>Next and Back get the song ready without playing it.<br>Songs stop on their own when they end.</footer>
 </main>
@@ -246,7 +273,15 @@ function updateConn() {
   $('connText').textContent = bad ? 'Mac not reachable' : 'Connected';
 }
 
+let seekHold = null;  // {pos, at}: keep a just-requested seek on screen until the Mac catches up
+
 function apply(state) {
+  if (seekHold) {
+    const age = performance.now() - seekHold.at;
+    const expected = seekHold.pos + (state.spotify === 'playing' ? age / 1000 : 0);
+    if (age > 2500 || Math.abs(state.position - expected) < 1.5) seekHold = null;
+    else state.position = expected;
+  }
   S = state; stateAt = performance.now();
   render();
 }
@@ -306,8 +341,17 @@ function render() {
   renderList();
 }
 
+let dragPos = null;   // seconds while the user drags the progress bar
+
 function tick() {
   if (!S) return;
+  if (dragPos !== null) {
+    const dur = S.duration || 1;
+    $('fill').style.width = (100 * dragPos / dur) + '%';
+    $('elapsed').textContent = fmt(dragPos);
+    $('remaining').textContent = '-' + fmt(dur - dragPos);
+    return;
+  }
   let pos = S.position;
   if (isPlaying()) pos += (performance.now() - stateAt) / 1000;
   const dur = S.duration || 1;
@@ -386,6 +430,60 @@ $('vol').addEventListener('touchend', () => { volDragging = false; });
 function nudge(d) { const v = Math.max(0, Math.min(100, +$('vol').value + d)); setVolUI(v); sendVolume(v); }
 $('volDown').onclick = () => nudge(-5);
 $('volUp').onclick = () => nudge(5);
+
+// ---- test tools: scrubbing ----
+function setTools(on) {
+  document.body.classList.toggle('scrub', on);
+  $('toolsSwitch').classList.toggle('on', on);
+  try { localStorage.setItem('testTools', on ? '1' : '0'); } catch (e) {}
+}
+$('toolsSwitch').onclick = () => {
+  const on = !document.body.classList.contains('scrub');
+  setTools(on);
+  if (on) window.scrollTo({ top: 0, behavior: 'smooth' });
+};
+try { setTools(localStorage.getItem('testTools') === '1' || /[?&]tools\b/.test(location.search)); } catch (e) {}
+
+function currentPos() {
+  if (!S) return 0;
+  let pos = S.position;
+  if (isPlaying()) pos += (performance.now() - stateAt) / 1000;
+  return Math.min(pos, S.duration || pos);
+}
+function seekTo(sec) {
+  if (!S) return;
+  sec = Math.max(0, Math.min(sec, (S.duration || 1) - 1));
+  S.position = sec; S.onStation = true; stateAt = performance.now();
+  seekHold = { pos: sec, at: performance.now() };
+  tick();
+  api('seek', { position: sec });
+}
+function posFromEvent(e) {
+  const r = $('progress').querySelector('.track').getBoundingClientRect();
+  const f = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+  return f * (S ? S.duration || 0 : 0);
+}
+$('progress').addEventListener('pointerdown', (e) => {
+  if (!document.body.classList.contains('scrub') || !S) return;
+  $('progress').setPointerCapture(e.pointerId);
+  document.body.classList.add('dragging');
+  dragPos = posFromEvent(e); tick();
+});
+$('progress').addEventListener('pointermove', (e) => {
+  if (dragPos === null) return;
+  dragPos = posFromEvent(e); tick();
+});
+function endDrag(e, commit) {
+  if (dragPos === null) return;
+  const target = dragPos;
+  dragPos = null;
+  document.body.classList.remove('dragging');
+  if (commit) seekTo(target); else tick();
+}
+$('progress').addEventListener('pointerup', (e) => endDrag(e, true));
+$('progress').addEventListener('pointercancel', (e) => endDrag(e, false));
+$('back15').onclick = () => seekTo(currentPos() - 15);
+$('fwd15').onclick = () => seekTo(currentPos() + 15);
 
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { lastOk = Date.now(); } });
 poll();

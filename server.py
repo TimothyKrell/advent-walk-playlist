@@ -349,6 +349,9 @@ end tell
     def set_volume(self, volume):
         self.run(f'tell application "Spotify" to set sound volume to {int(volume)}')
 
+    def seek(self, seconds):
+        self.run(f'tell application "Spotify" to set player position to {seconds:.2f}')
+
     def silence_and_rewind(self, volume):
         self.run(
             f"""
@@ -524,6 +527,14 @@ class Controller:
         elif cmd == "restart":
             self._stop_current()
             self._load(self.cued)
+        elif cmd == "seek":
+            # Testing aid: jump to a point in the cued station's song.
+            snap = self._refresh()
+            if snap["track"] != STATIONS[self.cued]["uri"]:
+                self._load(self.cued, note=False)
+            duration = STATIONS[self.cued]["durationMs"] / 1000.0
+            self.walk_done = False
+            self.spotify.seek(max(0.0, min(float(arg), duration - 1.0)))
         elif cmd == "cue":
             i = int(arg)
             if 0 <= i < len(STATIONS):
@@ -731,6 +742,8 @@ class Handler(SimpleHTTPRequestHandler):
             CONTROLLER.submit(name)
         elif name == "cue":
             CONTROLLER.submit("cue", int(body.get("index", 0)))
+        elif name == "seek":
+            CONTROLLER.submit("seek", float(body.get("position", 0)))
         else:
             return self._json({"error": "unknown command"}, 404)
         return self._json(CONTROLLER.state())
