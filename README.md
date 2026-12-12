@@ -87,8 +87,9 @@ To stop, close the Terminal window (or press Ctrl+C in it).
 
 ## Changing stations or songs
 
-Edit `stations.json`. Each entry has the station label and name, the song,
-and the Spotify track URI. In the Spotify app, right-click a song and choose
+Edit `stations.json`. Update the title and playlist URI, then set each station's
+label, name, song, artist, duration in milliseconds (`durationMs`), artwork
+path, and Spotify track URI. In the Spotify app, right-click a song and choose
 **Share → Copy Song Link**. The ID after `/track/` goes in `spotify:track:<id>`.
 Artwork lives in `static/art/`.
 
@@ -98,19 +99,28 @@ Artwork lives in `static/art/`.
 with the `python3` that macOS provides). It controls the Spotify desktop app
 through AppleScript and checks playback several times a second.
 
-Spotify reports each song as about a second longer than its audio. At the real
-end the playback position freezes briefly before Spotify moves on. In a song's
-last few seconds a tight watcher checks the position every ~40 ms and pauses as
-soon as it stops moving, before the next song can start. The next station is
-then shown as ready; nothing is loaded into Spotify until Play is pressed.
+In the last few seconds of a song, the remote watches for the position to
+stop moving, the track to change, or the song to reach its listed end. It
+silences the transition, checks that Spotify stays paused, then restores and
+checks the volume. Spotify may already show the next title. The remote never
+starts a song to preload it.
 
-Play starts the station's song in one step at its saved volume, then checks
-that the song is actually moving. Spotify sometimes says "playing" while
-nothing plays (this happened twice at the 2026 walk). If the song isn't moving
-within a few seconds, the remote starts it again automatically. Play and Pause
-also go by whether the song is moving, not by what Spotify claims. If Spotify
-ignores a pause, it is muted so the room goes quiet, and the next Play turns
-the sound back on.
+**Ready** means the next Play starts that station at 0:00 at its saved volume.
+Only a mid-song pause or an intentional seek sets a position to resume from.
+While a station is ready, playing other music in Spotify leaves the cue alone.
+
+Play checks that the requested song's position advances. If it doesn't, the
+remote retries once. The phone disables the button during this check so a
+second tap can't immediately pause the song. For the first three seconds after
+startup, the remote can correct an unexpected drop to zero once. Changing the
+remote's volume cancels that check. If Spotify repeatedly ignores a pause, the
+remote keeps it muted until Play.
+
+Run `python3 -m unittest -v` to check playback logic with simulated Spotify
+responses. This works without a Mac and leaves saved volumes alone. Before an
+event, also rehearse on the playback Mac with the actual playlist. Verify that
+each song stops, the next station stays ready at 0:00 during the break, and
+the closing song leaves Spotify paused.
 
 The phone page is plain HTML/JS in `static/`.
 

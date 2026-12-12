@@ -279,7 +279,7 @@ function apply(state) {
   if (seekHold) {
     const age = performance.now() - seekHold.at;
     const expected = seekHold.pos + (state.spotify === 'playing' ? age / 1000 : 0);
-    if (age > 2500 || Math.abs(state.position - expected) < 1.5) seekHold = null;
+    if (seekHold.cued !== state.cued || state.walkDone || age > 2500 || Math.abs(state.position - expected) < 1.5) seekHold = null;
     else state.position = expected;
   }
   S = state; stateAt = performance.now();
@@ -304,7 +304,7 @@ function render() {
   pill.className = 'pill';
   let hint = '';
   if (S.spotify === 'notrunning') { pt.textContent = 'Spotify is closed'; hint = 'Open Spotify on the Mac, or press play to launch it.'; }
-  else if (S.busy || S.pending) { pill.classList.add('busy'); pt.textContent = S.busy || 'One moment…'; hint = 'Starting the music…'; }
+  else if (S.busy || S.pending) { pill.classList.add('busy'); pt.textContent = S.busy || 'One moment…'; hint = 'Please wait…'; }
   else if (S.stalled) { pill.classList.add('busy'); pt.textContent = 'Stuck – tap Play'; hint = 'Spotify stopped moving. Play starts the song again.'; }
   else if (isPlaying()) { pill.classList.add('playing'); pt.textContent = 'Playing'; hint = 'Pause fades out gently.'; }
   else if (S.walkDone) { pt.textContent = 'Walk complete'; hint = 'Tap any station below to play it again.'; }
@@ -314,7 +314,8 @@ function render() {
 
   const big = $('play');
   big.classList.toggle('playing', isPlaying());
-  big.classList.toggle('wait', !!S.busy);
+  big.disabled = !!(S.busy || S.pending);
+  big.classList.toggle('wait', big.disabled);
   $('playIcon').innerHTML = isPlaying() ? PAUSE : PLAY;
 
   $('prev').disabled = S.cued === 0;
@@ -397,7 +398,9 @@ function pickStation(i) {
 }
 
 $('play').onclick = () => {
-  if (!S) return;
+  if (!S || S.busy || S.pending) return;
+  // A second tap during a retry must not queue a pause behind Play.
+  S.pending = true;
   // Optimistic flip so the button responds instantly.
   if (isPlaying()) { S.spotify = 'paused'; S.position = S.position + (performance.now() - stateAt) / 1000; }
   else { S.busy = 'Starting…'; S.stalled = false; }
@@ -455,7 +458,7 @@ function seekTo(sec) {
   if (!S) return;
   sec = Math.max(0, Math.min(sec, (S.duration || 1) - 1));
   S.position = sec; S.onStation = true; stateAt = performance.now();
-  seekHold = { pos: sec, at: performance.now() };
+  seekHold = { pos: sec, at: performance.now(), cued: S.cued };
   tick();
   api('seek', { position: sec });
 }
