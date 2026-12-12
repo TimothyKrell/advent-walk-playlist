@@ -286,7 +286,7 @@ function apply(state) {
   render();
 }
 
-function isPlaying() { return S && S.onStation && S.spotify === 'playing' && !S.busy; }
+function isPlaying() { return S && S.onStation && S.spotify === 'playing' && !S.busy && !S.stalled; }
 
 function render() {
   if (!S) return;
@@ -304,10 +304,11 @@ function render() {
   pill.className = 'pill';
   let hint = '';
   if (S.spotify === 'notrunning') { pt.textContent = 'Spotify is closed'; hint = 'Open Spotify on the Mac, or press play to launch it.'; }
-  else if (S.busy || S.pending) { pill.classList.add('busy'); pt.textContent = S.busy ? 'Getting ready…' : 'One moment…'; }
+  else if (S.busy || S.pending) { pill.classList.add('busy'); pt.textContent = S.busy || 'One moment…'; hint = 'Starting the music…'; }
+  else if (S.stalled) { pill.classList.add('busy'); pt.textContent = 'Stuck – tap Play'; hint = 'Spotify stopped moving. Play starts the song again.'; }
   else if (isPlaying()) { pill.classList.add('playing'); pt.textContent = 'Playing'; hint = 'Pause fades out gently.'; }
   else if (S.walkDone) { pt.textContent = 'Walk complete'; hint = 'Tap any station below to play it again.'; }
-  else if (S.onStation && S.position > 1) { pt.textContent = 'Paused'; hint = 'Play picks up where it left off.'; }
+  else if (S.onStation && S.position > 1 && S.position < (S.duration || 0) - 3) { pt.textContent = 'Paused'; hint = 'Play picks up where it left off.'; }
   else { pill.classList.add('ready'); pt.textContent = 'Ready'; hint = 'Press play when the reading is done.'; }
   $('hint').textContent = hint;
 
@@ -399,7 +400,7 @@ $('play').onclick = () => {
   if (!S) return;
   // Optimistic flip so the button responds instantly.
   if (isPlaying()) { S.spotify = 'paused'; S.position = S.position + (performance.now() - stateAt) / 1000; }
-  else { S.busy = S.onStation ? null : 'loading'; S.spotify = 'playing'; S.onStation = true; }
+  else { S.busy = 'Starting…'; S.stalled = false; }
   stateAt = performance.now();
   render();
   api('toggle');

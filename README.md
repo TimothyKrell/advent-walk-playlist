@@ -54,6 +54,13 @@ To stop, close the Terminal window (or press Ctrl+C in it).
   keeps it from sleeping while it runs.
 - During a rehearsal, set each station's volume on your phone. The remote
   saves those levels on that Mac in `levels.json`.
+- **Right before the walk:** quit Spotify on the Mac (⌘Q) and open it again, so
+  it starts fresh. Close the Spotify app on phones, so no phone is acting as a
+  Spotify remote at the same time.
+- Do a full run-through with the remote. The test tools switch at the bottom of
+  the phone page lets you drag through songs to check endings quickly.
+- After the walk, **quit the remote** (close its Terminal window) before playing
+  other music. It is built to keep Spotify on the walk playlist.
 
 ## If the phone can't connect
 
@@ -67,11 +74,12 @@ To stop, close the Terminal window (or press Ctrl+C in it).
 
 ## If Spotify won't respond
 
-- **Pause doesn't work, or the remote says Spotify is playing on another
-  device:** Spotify on the Mac is sending audio somewhere else through Spotify
-  Connect, such as a phone or another computer. In Spotify on the Mac, click
-  the devices icon at the bottom right and choose this Mac. (When this happens
-  the remote turns the volume to 0, so the room still goes quiet.)
+- **The phone says "Stuck – tap Play" or "Spotify didn't start":** tap Play
+  once and wait a few seconds. The remote starts the song again by itself. If
+  it still won't start, quit and reopen Spotify on the Mac, then tap Play.
+- **No sound but the remote says Playing:** check that Spotify on the Mac is
+  playing on the Mac itself, not another device (devices icon, bottom right of
+  the Spotify window).
 - macOS may have blocked control of Spotify. Go to **System Settings →
   Privacy & Security → Automation → Terminal** and turn on **Spotify**.
 - Make sure Spotify is signed in and can play the playlist by hand.
@@ -93,6 +101,29 @@ through AppleScript and checks playback several times a second.
 Spotify reports each song as about a second longer than its audio. At the real
 end the playback position freezes briefly before Spotify moves on. In a song's
 last few seconds a tight watcher checks the position every ~40 ms and pauses as
-soon as it stops moving, before the next song can start. The remote then
-quietly loads the next station's song, muted, at 0:00. The phone page is plain
-HTML/JS in `static/`.
+soon as it stops moving, before the next song can start. The next station is
+then shown as ready; nothing is loaded into Spotify until Play is pressed.
+
+Play starts the station's song in one step at its saved volume, then checks
+that the song is actually moving. Spotify sometimes says "playing" while
+nothing plays (this happened twice at the 2026 walk). If the song isn't moving
+within a few seconds, the remote starts it again automatically. Play and Pause
+also go by whether the song is moving, not by what Spotify claims. If Spotify
+ignores a pause, it is muted so the room goes quiet, and the next Play turns
+the sound back on.
+
+The phone page is plain HTML/JS in `static/`.
+
+## Sound system (Behringer XR18)
+
+`mixer/xair.py` is a tiny OSC client for Behringer X Air mixers (XR12/16/18):
+`get`, `set` and `node` (text dump of a settings group). Set the mixer's IP
+address in `MIXER` at the top. `mixer/build_snapshot.py` shows how the 2026
+outdoor snapshot was built: inputs muted, the Computer (USB) channel panned
+fully to the outdoor speaker, a low cut and gentle compression. Snapshots used
+at the venue: slot 6 = normal setup backup, 7 = Advent Walk outside on the
+left speaker, 8 = outside on the right, 9 = inside speaker only.
+
+The Mac's audio is summed to mono (System Settings → Accessibility → Audio →
+"Play stereo audio as mono"), so panning the music to one speaker loses
+nothing.

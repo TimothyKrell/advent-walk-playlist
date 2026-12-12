@@ -68,11 +68,6 @@ def _friendly_error(stderr):
     return stderr.strip() or "Spotify did not respond."
 
 
-OTHER_DEVICE = (
-    "Spotify on this Mac is playing on another device, so it can't be paused from here. "
-    "In Spotify, click the devices icon (bottom right) and choose this Mac."
-)
-
 # AppleScript fragment: pause, and keep insisting until Spotify reports it.
 PAUSE_VERIFIED = """
   pause
@@ -192,10 +187,7 @@ end tell
         if proc.returncode != 0:
             log(f"osascript error: {proc.stderr.strip()}")
             raise SpotifyError(_friendly_error(proc.stderr))
-        out = proc.stdout.strip()
-        if out == "stuck":
-            raise SpotifyError(OTHER_DEVICE)
-        return out
+        return proc.stdout.strip()
 
     def status(self):
         out = self.run(
@@ -249,11 +241,8 @@ end if
                 return
         raise SpotifyError("Spotify didn't open. Open it on the Mac and try again.")
 
-    def load_paused(self, uri, volume):
-        """Silently load a track at 0:00, paused, then restore the volume.
-
-        If Spotify refuses to pause, the volume stays at 0 so nothing is heard.
-        """
+    def start_track(self, uri, volume, retry=False):
+        """Start a station's song from the top, in the playlist, at its volume."""
         self.ensure_running()
         self.run(
             f"""
@@ -262,36 +251,17 @@ tell application "Spotify"
     set shuffling to false
     set repeating to false
   end try
-  set sound volume to 0
-  play track "{uri}" in context "{PLAYLIST}"
-  repeat 80 times
-    set isReady to false
-    try
-      if (id of current track) is "{uri}" and player state is playing then set isReady to true
-    end try
-    if isReady then exit repeat
-    delay 0.05
-  end repeat
-  delay 0.25
-{PAUSE_VERIFIED}
-  if not isPaused then return "stuck"
-  set player position to 0
-  delay 0.2
-{PAUSE_VERIFIED}
-  if not isPaused then return "stuck"
-  repeat 8 times
-    if player position < 0.15 then exit repeat
-    set player position to 0
-    delay 0.15
-  end repeat
+  {"pause" if retry else ""}
+  {"delay 0.3" if retry else ""}
   set sound volume to {int(volume)}
-  return "ok"
+  play track "{uri}" in context "{PLAYLIST}"
 end tell
 """,
             timeout=15.0,
         )
 
-    def play(self, volume, fade_in):
+    def resume(self, volume, fade_in, from_top=False):
+        """Continue the current song (fading in mid-song), or restart it from 0:00."""
         if fade_in:
             steps = 12
             self.run(
@@ -307,41 +277,33 @@ end tell
 """
             )
         else:
-            # Starting a song from the top: make sure it really starts at 0:00.
             self.run(
-                f'tell application "Spotify"\nset player position to 0\n'
-                f'set sound volume to {int(volume)}\nplay\nend tell'
+                'tell application "Spotify"\n'
+                + ("set player position to 0\n" if from_top else "")
+                + f"set sound volume to {int(volume)}\nplay\nend tell"
             )
 
-    def fade_out_and_pause(self, volume):
+    def pause_or_mute(self, volume, fade):
+        """Pause (with an optional fade). If Spotify ignores the pause, mute it
+        instead so the room still goes quiet. Returns "paused" or "muted"."""
         steps = 15
-        self.run(
-            f"""
-tell application "Spotify"
+        fade_script = f"""
   if player state is playing then
     repeat with i from {steps - 1} to 0 by -1
       set sound volume to round ({int(volume)} * i / {steps})
       delay {FADE_OUT_S / steps}
     end repeat
-  end if
-{PAUSE_VERIFIED}
-  if not isPaused then return "stuck"
-  set sound volume to {int(volume)}
-  return "ok"
-end tell
-"""
-        )
-
-    def pause_now(self):
-        self.run(
+  end if""" if fade else ""
+        return self.run(
             f"""
-tell application "Spotify"
+tell application "Spotify"{fade_script}
 {PAUSE_VERIFIED}
   if not isPaused then
     set sound volume to 0
-    return "stuck"
+    return "muted"
   end if
-  return "ok"
+  set sound volume to {int(volume)}
+  return "paused"
 end tell
 """
         )
@@ -351,20 +313,6 @@ end tell
 
     def seek(self, seconds):
         self.run(f'tell application "Spotify" to set player position to {seconds:.2f}')
-
-    def silence_and_rewind(self, volume):
-        self.run(
-            f"""
-tell application "Spotify"
-  set sound volume to 0
-{PAUSE_VERIFIED}
-  if not isPaused then return "stuck"
-  set player position to 0
-  set sound volume to {int(volume)}
-  return "ok"
-end tell
-"""
-        )
 
 
 class Controller:
@@ -385,6 +333,9 @@ class Controller:
         self.end_pending = False
         self.working = False
         self.walk_done = False
+        self.muted = False          # a pause was ignored, so Spotify was muted instead
+        self.stalled = False        # Spotify says "playing" but the song isn't moving
+        self.stall_since = None
 
     # ----- persistence -------------------------------------------------
     def _load_levels(self):
@@ -420,6 +371,7 @@ class Controller:
         try:
             if self.snap.get("track") == STATIONS[i]["uri"] and not self.busy:
                 self.spotify.set_volume(value)
+                self.muted = False
         except SpotifyError as e:
             self._fail(str(e))
 
@@ -457,6 +409,7 @@ class Controller:
                 "notice": self.notice,
                 "noticeId": self.notice_id,
                 "walkDone": self.walk_done,
+                "stalled": self.stalled,
             }
 
     # ----- worker ----------------------------------------------------------
@@ -478,96 +431,135 @@ class Controller:
             self.snap_time = time.time()
         return snap
 
-    def _stop_current(self):
-        snap = self._refresh()
-        if snap["state"] == "playing":
-            on_station = snap["track"] == STATIONS[self.cued]["uri"]
-            vol = self.volume_for(self.cued) if on_station else DEFAULT_VOLUME
-            self.spotify.fade_out_and_pause(vol)
+    # ----- helpers -----------------------------------------------------------
+    def _station(self, i=None):
+        return STATIONS[self.cued if i is None else i]
 
-    def _load(self, i, note=True):
-        self.busy = f"Getting {STATIONS[i]['label']} ready…"
+    def _is_moving(self, snap=None):
+        """Spotify can claim "playing" while nothing plays. Trust the clock."""
+        a = snap or self._refresh()
+        if a["state"] != "playing":
+            return False, a
+        time.sleep(0.35)
+        b = self._refresh()
+        moving = b["state"] == "playing" and b["track"] == a["track"] and b["position"] > a["position"] + 0.05
+        return moving, b
+
+    def _wait_moving(self, uri, timeout):
+        first = None
+        end = time.time() + timeout
+        while time.time() < end:
+            snap = self._refresh()
+            if snap["track"] == uri and snap["state"] == "playing":
+                if first is None:
+                    first = snap["position"]
+                elif snap["position"] > first + 0.2:
+                    return True
+            time.sleep(0.25)
+        return False
+
+    def _pause_current(self, fade=True):
+        """Pause whatever is playing. Never leaves things stuck: if Spotify
+        ignores the pause it is muted, and the next Play restores the volume."""
+        snap = self._refresh()
+        if snap["state"] != "playing":
+            return
+        vol = self.volume_for(self.cued) if snap["track"] == self._station()["uri"] else DEFAULT_VOLUME
+        if self.spotify.pause_or_mute(vol, fade) == "muted":
+            self.muted = True
+            log("Spotify ignored pause; muted it instead")
+
+    def _ready(self, i, notice=None):
+        """Mark station i as next up. Nothing is loaded into Spotify until Play."""
         self.cued = i
         self.walk_done = False
-        self.spotify.load_paused(STATIONS[i]["uri"], self.volume_for(i))
-        self._refresh()
-        if note:
-            s = STATIONS[i]
-            self._set_notice(f"{s['label']} ready: {s['song']}")
+        s = self._station()
+        self._set_notice(notice or f"{s['label']} ready: {s['song']}")
 
+    def _advance_after_end(self):
+        finished = self.cued
+        if finished < len(STATIONS) - 1:
+            nxt = STATIONS[finished + 1]
+            self._ready(finished + 1, f"{STATIONS[finished]['label']} finished. {nxt['label']} is ready: {nxt['song']}")
+        else:
+            self.walk_done = True
+            self._set_notice("That was the last song. The walk is complete!")
+
+    def _play(self):
+        st = self._station()
+        uri, vol = st["uri"], self.volume_for(self.cued)
+        duration = st["durationMs"] / 1000.0
+        snap = self._refresh()
+        self.walk_done = False
+        self.muted = False
+        self.busy = f"Starting {st['label']}…"
+        on_station = snap["track"] == uri and snap["state"] in ("paused", "playing")
+        if on_station and 2.0 < snap["position"] < duration - 3.0:
+            self.spotify.resume(vol, fade_in=True)            # continue mid-song
+        elif on_station:
+            self.spotify.resume(vol, fade_in=False, from_top=True)
+        else:
+            self.spotify.start_track(uri, vol)                 # load and play in one step
+        if self._wait_moving(uri, 4.0):
+            return
+        # Spotify said yes but nothing is moving: start the song again, once.
+        log(f"{st['label']} didn't start; starting it again")
+        resume_at = snap["position"] if on_station and 2.0 < snap["position"] < duration - 3.0 else 0.0
+        self.spotify.start_track(uri, vol, retry=True)
+        if self._wait_moving(uri, 5.0):
+            if resume_at:
+                self.spotify.seek(resume_at)
+            return
+        raise SpotifyError("Spotify didn't start the song. Tap Play to try again.")
+
+    # ----- commands ------------------------------------------------------------
     def _do(self, cmd, arg):
         if cmd == "play":
-            snap = self._refresh()
-            uri = STATIONS[self.cued]["uri"]
-            if snap["state"] == "playing" and snap["track"] == uri:
-                return
-            if snap["track"] != uri or snap["state"] not in ("paused", "playing"):
-                self._load(self.cued, note=False)
-                snap = self.snap
-            resume_mid_song = snap["position"] > 2.0
-            self.busy = None
-            self.walk_done = False
-            self.spotify.play(self.volume_for(self.cued), fade_in=resume_mid_song)
+            self._play()
         elif cmd == "pause":
-            self._stop_current()
+            self._pause_current()
         elif cmd == "toggle":
-            snap = self._refresh()
-            if snap["state"] == "playing":
-                self._stop_current()
+            moving, snap = self._is_moving()
+            if moving and self.muted:
+                # A pause was ignored earlier and Spotify was muted instead: unmute.
+                self.spotify.set_volume(self.volume_for(self.cued))
+                self.muted = False
+            elif moving:
+                self._pause_current()
             else:
-                self._do("play", None)
+                self._play()
         elif cmd == "next":
             if self.cued < len(STATIONS) - 1:
-                self._stop_current()
-                self._load(self.cued + 1)
+                self._pause_current()
+                self._ready(self.cued + 1)
         elif cmd == "prev":
             if self.cued > 0:
-                self._stop_current()
-                self._load(self.cued - 1)
-        elif cmd == "restart":
-            self._stop_current()
-            self._load(self.cued)
-        elif cmd == "seek":
-            # Testing aid: jump to a point in the cued station's song.
-            snap = self._refresh()
-            if snap["track"] != STATIONS[self.cued]["uri"]:
-                self._load(self.cued, note=False)
-            duration = STATIONS[self.cued]["durationMs"] / 1000.0
-            self.walk_done = False
-            self.spotify.seek(max(0.0, min(float(arg), duration - 1.0)))
+                self._pause_current()
+                self._ready(self.cued - 1)
         elif cmd == "cue":
             i = int(arg)
             if 0 <= i < len(STATIONS):
-                self._stop_current()
-                self._load(i)
+                self._pause_current()
+                self._ready(i)
+        elif cmd == "restart":
+            self._pause_current()
+            if self._refresh()["track"] == self._station()["uri"]:
+                self.spotify.seek(0)
+            self._ready(self.cued)
+        elif cmd == "seek":
+            # Testing aid: jump to a point in the station's song (starts it if needed).
+            st = self._station()
+            if self._refresh()["track"] != st["uri"]:
+                self._play()
+            self.walk_done = False
+            self.spotify.seek(max(0.0, min(float(arg), st["durationMs"] / 1000.0 - 1.0)))
         elif cmd == "auto_end":
-            finished = self.cued
-            self.spotify.pause_now()
-            self._refresh()
-            if finished < len(STATIONS) - 1:
-                self._load(finished + 1, note=False)
-                nxt = STATIONS[finished + 1]
-                self._set_notice(
-                    f"{STATIONS[finished]['label']} finished. {nxt['label']} is ready: {nxt['song']}"
-                )
-            else:
-                self.spotify.silence_and_rewind(self.volume_for(finished))
-                self.walk_done = True
-                self._set_notice("That was the last song. The walk is complete!")
+            self._pause_current(fade=False)   # the watcher already paused; make sure
+            self._advance_after_end()
         elif cmd == "recover":
-            # Spotify slipped into another track. Silence it and treat that
-            # track as cued (or re-cue the next station if it isn't ours).
-            i = arg
-            if i is None:
-                if self.cued < len(STATIONS) - 1:
-                    self._load(self.cued + 1)
-                else:
-                    self.spotify.pause_now()
-                    self.walk_done = True
-            else:
-                self.cued = i
-                self.spotify.silence_and_rewind(self.volume_for(i))
-                self._set_notice(f"{STATIONS[i]['label']} ready: {STATIONS[i]['song']}")
+            # Spotify rolled past the end into another song: silence it and move on.
+            self._pause_current(fade=False)
+            self._advance_after_end()
 
     def worker(self):
         while True:
@@ -603,25 +595,37 @@ class Controller:
                 self._fail(str(e), from_poll=True)
                 continue
             if self.working or self.busy or not self.commands.empty() or self.end_pending:
+                self.stall_since = None
                 continue
             self._watch(snap)
 
     def _watch(self, snap):
-        cued_uri = STATIONS[self.cued]["uri"]
+        cued_uri = self._station()["uri"]
         prev = self.prev_snap
-        if snap["state"] == "playing":
-            if snap["track"] == cued_uri:
-                remaining = snap["duration"] - snap["position"]
-                if snap["duration"] > 0 and remaining <= END_WATCH_S:
-                    self._watch_end(cued_uri, snap["duration"])
-            elif prev.get("track") == cued_uri and prev.get("state") == "playing":
-                # Rolled past the end of our song into something else.
-                log("rolled past the end without the watcher; recovering")
-                self.end_pending = True
-                self.submit("recover", URI_TO_INDEX.get(snap["track"]))
-        elif snap["track"] in URI_TO_INDEX and snap["track"] != cued_uri:
-            # Someone picked a station in the Spotify app itself; follow along.
+        on_station = snap["track"] == cued_uri
+        # "Playing" but the position isn't moving: tell the phone so Play can fix it.
+        if snap["state"] == "playing" and on_station and snap["position"] == prev.get("position"):
+            self.stall_since = self.stall_since or time.time()
+        else:
+            self.stall_since = None
+        self.stalled = bool(self.stall_since and time.time() - self.stall_since > 3.0)
+
+        if snap["state"] != "playing":
+            return
+        if on_station:
+            remaining = snap["duration"] - snap["position"]
+            if snap["duration"] > 0 and remaining <= END_WATCH_S:
+                self._watch_end(cued_uri, snap["duration"])
+        elif (prev.get("track") == cued_uri and prev.get("state") == "playing"
+              and prev.get("duration", 0) - prev.get("position", 0) < 6):
+            # Rolled past the end of our song into the next one.
+            log("rolled past the end without the watcher; recovering")
+            self.end_pending = True
+            self.submit("recover")
+        elif snap["track"] in URI_TO_INDEX:
+            # Someone started a station from the Spotify app itself; follow along.
             self.cued = URI_TO_INDEX[snap["track"]]
+        # Anything else is music someone chose in Spotify: leave it alone.
 
     def _watch_end(self, uri, duration):
         try:
@@ -630,16 +634,9 @@ class Controller:
             self._fail(str(e), from_poll=True)
             return
         log(f"end watcher: {result}")
-        if result == "ended":
+        if result in ("ended", "rolled"):
             self.end_pending = True
             self.submit("auto_end")
-        elif result == "rolled":
-            self.end_pending = True
-            try:
-                self._refresh()
-            except SpotifyError:
-                pass
-            self.submit("recover", URI_TO_INDEX.get(self.snap.get("track")))
 
     def adopt_current(self):
         """On startup, if Spotify is already on one of our tracks, start from it."""
